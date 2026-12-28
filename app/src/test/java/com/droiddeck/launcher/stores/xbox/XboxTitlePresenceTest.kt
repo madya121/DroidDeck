@@ -1288,6 +1288,43 @@ class XboxTitlePresenceTest {
         } finally {
             suspendedPresence.stop()
         }
+
+        val syncTime = AtomicLong(1_000L)
+        val isSuspended = AtomicBoolean(true)
+        val syncMethods = Collections.synchronizedList(ArrayList<String>())
+        val synced = XboxTitlePresence(
+            current = { true },
+            suspended = { isSuspended.get() },
+            request = { _, method, _, _, _ ->
+                syncMethods.add(method)
+                XboxTitlePresence.HttpResult(if (method == "POST") 200 else 204)
+            },
+            now = { syncTime.get() },
+            watchdogIntervalMs = 0L,
+        )
+        try {
+            synced.syncSuspended()
+            assertTrue(synced.accept("42", auth, postSig, removeSig))
+            assertTrue(synced.awaitIdle())
+            syncTime.addAndGet(300_000L)
+            synced.watchTick()
+            assertTrue(synced.awaitIdle())
+            assertEquals(listOf("POST"), syncMethods)
+
+            isSuspended.set(false)
+            synced.syncSuspended()
+            syncTime.addAndGet(89_999L)
+            synced.watchTick()
+            assertTrue(synced.awaitIdle())
+            assertEquals(listOf("POST"), syncMethods)
+
+            syncTime.addAndGet(1L)
+            synced.watchTick()
+            assertTrue(synced.awaitIdle())
+            assertEquals(listOf("POST", "DELETE"), syncMethods)
+        } finally {
+            synced.stop()
+        }
     }
 
     @Test fun runtimePresenceLifecycleUsesAccountSnapshot() {

@@ -220,22 +220,32 @@ internal class XboxTitlePresence(
         return true
     }
 
+    fun syncSuspended() {
+        synchronized(lock) {
+            applySuspendLocked(suspended())
+        }
+    }
+
     fun onSuspendChanged(isSuspended: Boolean) {
         synchronized(lock) {
-            if (closed) return
-            val currentTime = now()
-            if (isSuspended) {
-                if (suspendedSince == null) suspendedSince = currentTime
-                cancelWatchdogLocked()
-            } else {
-                val pausedAt = suspendedSince
-                if (pausedAt != null) {
-                    lastSeen += (currentTime - pausedAt).coerceAtLeast(0L)
-                    suspendedSince = null
-                }
-                if (credentials != null && !retiring) {
-                    armWatchdogLocked(currentTime)
-                }
+            applySuspendLocked(isSuspended)
+        }
+    }
+
+    private fun applySuspendLocked(isSuspended: Boolean) {
+        if (closed) return
+        val currentTime = now()
+        if (isSuspended) {
+            if (suspendedSince == null) suspendedSince = currentTime
+            cancelWatchdogLocked()
+        } else {
+            val pausedAt = suspendedSince
+            if (pausedAt != null) {
+                lastSeen += (currentTime - pausedAt).coerceAtLeast(0L)
+                suspendedSince = null
+            }
+            if (credentials != null && !retiring) {
+                armWatchdogLocked(currentTime)
             }
         }
     }

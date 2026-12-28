@@ -103,9 +103,9 @@ internal object XboxRuntime {
                         coordinator = presenceCoordinator,
                         coordinatorScope = account,
                     )
-                    if (SessionState.suspended) presence.onSuspendChanged(true)
                     val bridge = XboxPresenceBridge(titleId, { lifecycle() != XboxTitlePresence.Lifecycle.REVOKED }, presence)
                     synchronized(state) { activePresences.add(presence) }
+                    presence.syncSuspended()
                     val resource = java.io.Closeable {
                         synchronized(state) { activePresences.remove(presence) }
                         bridge.close()
