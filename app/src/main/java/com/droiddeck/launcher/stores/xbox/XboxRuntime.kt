@@ -16,12 +16,29 @@ internal object XboxRuntime {
     private val views = XboxLaunchViews()
     private val launches = XboxLaunchLeases { android.os.SystemClock.uptimeMillis() }
     private val presenceCoordinator = XboxTitlePresence.Coordinator()
+    @Volatile private var cachedAccountState: StoreAccounts.AccountState = StoreAccounts.AccountState.SignedOut
+    private val activePresences = LinkedHashSet<XboxTitlePresence>()
+
+    private fun refreshAccountState(app: Context): StoreAccounts.AccountState {
+        val gen = synchronized(state) { generation }
+        val current = StoreAccounts.accountState(app, Store.XBOX)
+        synchronized(state) {
+            if (generation == gen) cachedAccountState = current
+        }
+        return current
+    }
+
+    fun onSuspendChanged(suspended: Boolean) {
+        val snapshot = synchronized(state) { activePresences.toList() }
+        snapshot.forEach { it.onSuspendChanged(suspended) }
+    }
+
     fun isActive(id: String): Boolean = launches.active(id)
     fun released(token: String) { runCatching { launches.release(token)?.close() } }
     fun renew(app: Context, id: String, token: String): Boolean = launches.renew(token, id,
-        StoreAccounts.accountState(app, Store.XBOX), SessionState.sessionId.takeIf { SessionState.running })
+        refreshAccountState(app), SessionState.sessionId.takeIf { SessionState.running })
     private fun admit(app: Context, id: String, token: String): Boolean = launches.admit(token, id,
-        StoreAccounts.accountState(app, Store.XBOX), SessionState.sessionId.takeIf { SessionState.running })
+        refreshAccountState(app), SessionState.sessionId.takeIf { SessionState.running })
 
     private data class Authorization(val account: String, val token: String, val runtime: Long, val credentials: String)
 
@@ -33,7 +50,7 @@ internal object XboxRuntime {
             StoreGameSidecar.read(folder)?.takeIf { it.store == Store.XBOX && it.id == id && it.isInstalled }?.let { folder to it }
         }.firstOrNull() ?: error("Xbox game is not installed")
         val (account, token, current, credentials) = XboxCredentials.lifecycle(app) { epoch ->
-            val account = when (val state = StoreAccounts.accountState(app, Store.XBOX)) {
+            val account = when (val state = refreshAccountState(app)) {
                 is StoreAccounts.AccountState.SignedIn -> state.name
                 StoreAccounts.AccountState.Unavailable -> error("Xbox sign-in is temporarily unavailable")
                 StoreAccounts.AccountState.SignedOut -> error("Sign in to Xbox before playing")
@@ -43,7 +60,7 @@ internal object XboxRuntime {
         Thread({
             while (isActive(id)) {
                 Thread.sleep(10_000)
-                launches.stale(StoreAccounts.accountState(app, Store.XBOX), SessionState.sessionId.takeIf { SessionState.running },
+                launches.stale(refreshAccountState(app), SessionState.sessionId.takeIf { SessionState.running },
                     SessionState.suspended).forEach { runCatching { it.close() } }
             }
         }, "xbox-launch-expiry").start()
@@ -68,10 +85,10 @@ internal object XboxRuntime {
             val view = result.get(90, java.util.concurrent.TimeUnit.SECONDS)
             check(admit(app, id, token) && synchronized(state) { generation == current }) { "Xbox launch was cancelled" }
             val titleId = runCatching { XboxManifest.read(game.first).titleId }.getOrDefault("")
-            val presenceBridge = if (titleId.isNotEmpty()) {
+            val presenceEntry = if (titleId.isNotEmpty()) {
                 val lifecycle = {
-                    val signedIn = StoreAccounts.accountState(app, Store.XBOX)
-                    val live = synchronized(state) { generation == current } &&
+                    val (signedIn, genMatches) = synchronized(state) { cachedAccountState to (generation == current) }
+                    val live = genMatches &&
                         launches.valid(token, id, account, session, SessionState.suspended) &&
                         SessionState.running &&
                         SessionState.sessionId == session
@@ -86,17 +103,25 @@ internal object XboxRuntime {
                         coordinator = presenceCoordinator,
                         coordinatorScope = account,
                     )
-                    XboxPresenceBridge(titleId, { lifecycle() != XboxTitlePresence.Lifecycle.REVOKED }, presence)
+                    if (SessionState.suspended) presence.onSuspendChanged(true)
+                    val bridge = XboxPresenceBridge(titleId, { lifecycle() != XboxTitlePresence.Lifecycle.REVOKED }, presence)
+                    synchronized(state) { activePresences.add(presence) }
+                    val resource = java.io.Closeable {
+                        synchronized(state) { activePresences.remove(presence) }
+                        bridge.close()
+                    }
+                    bridge to resource
                 }.onFailure { error ->
                     runCatching {
                         StoresState.logLine("Xbox: title presence unavailable (${error.javaClass.simpleName})")
                     }
                 }.getOrNull()
             } else null
-            if (presenceBridge != null && !launches.attach(token, presenceBridge)) {
-                presenceBridge.close()
+            if (presenceEntry != null && !launches.attach(token, presenceEntry.second)) {
+                presenceEntry.second.close()
                 error("Xbox launch was cancelled")
             }
+            val presenceBridge = presenceEntry?.first
             return JSONObject().put("ok", true).put("socket", socket.path).put("lease", token)
                 .put("exe", view.getString("exe")).put("playfab", view.opt("playfab")).put("mountRoot", view.opt("mountRoot"))
                 .apply {
@@ -164,6 +189,8 @@ internal object XboxRuntime {
     fun stop() {
         val processes = synchronized(state) {
             generation++
+            cachedAccountState = StoreAccounts.AccountState.SignedOut
+            activePresences.clear()
             val all = launches.clear() + listOfNotNull(child)
             child = null; owner = null; serviceSocket = null
             all

@@ -202,7 +202,7 @@ class XboxTitlePresenceTest {
 
         current.set(false)
         assertFalse(presence.accept("43", auth, postSig, removeSig))
-        presence.watchTick()
+        assertFalse(presence.accept("42", auth, postSig, removeSig))
         assertTrue(postCancelled.await(3, TimeUnit.SECONDS))
         presence.stop()
         assertEquals(listOf("POST", "DELETE"), methods)
@@ -467,9 +467,8 @@ class XboxTitlePresenceTest {
             assertEquals(nextPost, calls[1].headers["Signature"])
 
             state.set(XboxTitlePresence.Lifecycle.REVOKED)
-            presence.watchTick()
-            assertTrue(presence.awaitIdle())
             assertFalse(presence.accept("42", auth, nextPost, nextRemove))
+            assertTrue(presence.awaitIdle())
             assertEquals(listOf("POST", "POST", "DELETE"), calls.map { it.method })
             assertEquals(nextRemove, calls[2].headers["Signature"])
         } finally {
@@ -1172,6 +1171,123 @@ class XboxTitlePresenceTest {
         laterTime.addAndGet(60_000L)
         laterStop.stop()
         assertEquals(listOf("POST", "DELETE", "DELETE"), laterMethods)
+    }
+
+    @Test fun abortsPostBeforeConnectWhenRevokedBeforeCancelRegistration() {
+        val state = java.util.concurrent.atomic.AtomicReference(XboxTitlePresence.Lifecycle.ACTIVE)
+        val enteredPost = CountDownLatch(1)
+        val proceedToRegister = CountDownLatch(1)
+        val postConnected = AtomicBoolean(false)
+        val cancelInvoked = AtomicBoolean(false)
+        val methods = Collections.synchronizedList(ArrayList<String>())
+        val presence = XboxTitlePresence(
+            lifecycle = { state.get() },
+            request = { _, method, _, _, registerCancel ->
+                methods.add(method)
+                if (method == "POST") {
+                    enteredPost.countDown()
+                    assertTrue(proceedToRegister.await(3, TimeUnit.SECONDS))
+                    registerCancel { cancelInvoked.set(true) }
+                    postConnected.set(true)
+                }
+                XboxTitlePresence.HttpResult(if (method == "POST") 200 else 204)
+            },
+            now = { 1_000L },
+            watchdogIntervalMs = 0L,
+        )
+        try {
+            assertTrue(presence.accept("42", auth, postSig, removeSig))
+            assertTrue(enteredPost.await(3, TimeUnit.SECONDS))
+
+            state.set(XboxTitlePresence.Lifecycle.REVOKED)
+            proceedToRegister.countDown()
+            assertTrue(presence.awaitIdle())
+
+            assertTrue(cancelInvoked.get())
+            assertFalse(postConnected.get())
+            assertEquals(listOf("POST"), methods)
+        } finally {
+            proceedToRegister.countDown()
+            presence.stop()
+        }
+    }
+
+    @Test fun oneShotWatchdogRearmsOnHeartbeatRetiresWithoutLifecycleReadsAndDefersAcrossSuspend() {
+        val lifecycleReads = AtomicInteger(0)
+        val retired = CountDownLatch(1)
+        val methods = Collections.synchronizedList(ArrayList<String>())
+        val presence = XboxTitlePresence(
+            lifecycle = {
+                lifecycleReads.incrementAndGet()
+                XboxTitlePresence.Lifecycle.ACTIVE
+            },
+            request = { _, method, _, _, _ ->
+                methods.add(method)
+                if (method == "DELETE") retired.countDown()
+                XboxTitlePresence.HttpResult(if (method == "POST") 200 else 204)
+            },
+            now = { System.nanoTime() / 1_000_000L },
+            heartbeatTimeoutMs = 180L,
+            watchdogIntervalMs = 180L,
+        )
+        try {
+            assertTrue(presence.accept("42", auth, postSig, removeSig))
+            assertTrue(presence.awaitIdle())
+            Thread.sleep(90L)
+            assertTrue(presence.accept("42", auth, postSig, removeSig))
+            Thread.sleep(90L)
+            assertEquals(listOf("POST"), methods)
+            val readsBeforeTimeout = lifecycleReads.get()
+
+            assertTrue(retired.await(3, TimeUnit.SECONDS))
+            assertTrue(presence.awaitIdle())
+            assertEquals(listOf("POST", "DELETE"), methods)
+            assertEquals(readsBeforeTimeout, lifecycleReads.get())
+        } finally {
+            presence.stop()
+        }
+
+        val time = AtomicLong(10_000L)
+        val suspendMethods = Collections.synchronizedList(ArrayList<String>())
+        val suspendLifecycleReads = AtomicInteger(0)
+        val suspendedPresence = XboxTitlePresence(
+            lifecycle = {
+                suspendLifecycleReads.incrementAndGet()
+                XboxTitlePresence.Lifecycle.ACTIVE
+            },
+            request = { _, method, _, _, _ ->
+                suspendMethods.add(method)
+                XboxTitlePresence.HttpResult(if (method == "POST") 200 else 204)
+            },
+            now = { time.get() },
+            watchdogIntervalMs = 0L,
+        )
+        try {
+            assertTrue(suspendedPresence.accept("42", auth, postSig, removeSig))
+            assertTrue(suspendedPresence.awaitIdle())
+            val readsAfterPost = suspendLifecycleReads.get()
+
+            time.addAndGet(30_000L)
+            suspendedPresence.onSuspendChanged(true)
+            time.addAndGet(3_600_000L)
+            suspendedPresence.watchTick()
+            assertTrue(suspendedPresence.awaitIdle())
+            assertEquals(listOf("POST"), suspendMethods)
+
+            suspendedPresence.onSuspendChanged(false)
+            time.addAndGet(59_999L)
+            suspendedPresence.watchTick()
+            assertTrue(suspendedPresence.awaitIdle())
+            assertEquals(listOf("POST"), suspendMethods)
+
+            time.addAndGet(1L)
+            suspendedPresence.watchTick()
+            assertTrue(suspendedPresence.awaitIdle())
+            assertEquals(listOf("POST", "DELETE"), suspendMethods)
+            assertEquals(readsAfterPost, suspendLifecycleReads.get())
+        } finally {
+            suspendedPresence.stop()
+        }
     }
 
     @Test fun runtimePresenceLifecycleUsesAccountSnapshot() {

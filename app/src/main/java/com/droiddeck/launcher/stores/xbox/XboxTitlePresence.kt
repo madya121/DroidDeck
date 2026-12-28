@@ -9,7 +9,8 @@ import java.util.concurrent.CompletableFuture
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.Future
-import java.util.concurrent.ScheduledExecutorService
+import java.util.concurrent.ScheduledFuture
+import java.util.concurrent.ScheduledThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.locks.ReentrantLock
@@ -29,7 +30,8 @@ internal class XboxTitlePresence(
     ) -> HttpResult = ::defaultRequest,
     private val now: () -> Long = { android.os.SystemClock.uptimeMillis() },
     private val wallNow: () -> Long = { System.currentTimeMillis() },
-    private val watchdogIntervalMs: Long = 1_000L,
+    private val heartbeatTimeoutMs: Long = HEARTBEAT_TIMEOUT_MS,
+    private val watchdogIntervalMs: Long = HEARTBEAT_TIMEOUT_MS,
     private val coordinator: Coordinator = Coordinator(),
     private val coordinatorScope: String = "",
     private val deleteMaxAttempts: Int = DELETE_MAX_ATTEMPTS,
@@ -137,7 +139,10 @@ internal class XboxTitlePresence(
     private var retiring = false
     private var postInFlight = false
     private var activeCancel: (() -> Unit)? = null
-    private var watchdogExecutor: ScheduledExecutorService? = null
+    private var watchdogExecutor: ScheduledThreadPoolExecutor? = null
+    private var watchdogTask: ScheduledFuture<*>? = null
+    private var watchdogGeneration = 0L
+    private var suspendedSince: Long? = null
     private var closing: CompletableFuture<Unit>? = null
 
     private fun laneKey(user: String): String =
@@ -182,24 +187,57 @@ internal class XboxTitlePresence(
         if (authorization.length > MAX_AUTH_LENGTH || !AUTH_PATTERN.matches(authorization)) return false
         if (!SIGNATURE_PATTERN.matches(post) || !SIGNATURE_PATTERN.matches(remove)) return false
 
+        var shouldStop = false
         synchronized(lock) {
-            if (closed || (this.user != null && this.user != user) || lifecycle() != Lifecycle.ACTIVE) return false
-            val currentTime = now()
-            val creds = Credentials(user, authorization, post, remove)
-            this.user = user
-            this.credentials = creds
-            this.lastSeen = currentTime
-            if (pendingCleanup != null) {
-                sent = true
-                pendingCleanup = null
+            if (closed || (this.user != null && this.user != user)) return false
+            when (lifecycle()) {
+                Lifecycle.ACTIVE -> Unit
+                Lifecycle.UNAVAILABLE -> return false
+                Lifecycle.REVOKED -> shouldStop = true
             }
-            if (retiring) cancelRetirementRetry()
-            ensureWatchdogLocked()
-            if (!retiring && !postInFlight && currentTime >= nextAttempt) {
-                schedulePostLocked(creds, currentTime)
+            if (!shouldStop) {
+                val currentTime = now()
+                val creds = Credentials(user, authorization, post, remove)
+                this.user = user
+                this.credentials = creds
+                this.lastSeen = currentTime
+                if (suspendedSince != null) suspendedSince = currentTime
+                if (pendingCleanup != null) {
+                    sent = true
+                    pendingCleanup = null
+                }
+                if (retiring) cancelRetirementRetry()
+                armWatchdogLocked(currentTime)
+                if (!retiring && !postInFlight && currentTime >= nextAttempt) {
+                    schedulePostLocked(creds, currentTime)
+                }
             }
         }
+        if (shouldStop) {
+            stopAsync()
+            return false
+        }
         return true
+    }
+
+    fun onSuspendChanged(isSuspended: Boolean) {
+        synchronized(lock) {
+            if (closed) return
+            val currentTime = now()
+            if (isSuspended) {
+                if (suspendedSince == null) suspendedSince = currentTime
+                cancelWatchdogLocked()
+            } else {
+                val pausedAt = suspendedSince
+                if (pausedAt != null) {
+                    lastSeen += (currentTime - pausedAt).coerceAtLeast(0L)
+                    suspendedSince = null
+                }
+                if (credentials != null && !retiring) {
+                    armWatchdogLocked(currentTime)
+                }
+            }
+        }
     }
 
     private fun schedulePostLocked(creds: Credentials, currentTime: Long) {
@@ -213,34 +251,51 @@ internal class XboxTitlePresence(
         }
     }
 
-    private fun ensureWatchdogLocked() {
-        if (watchdogExecutor != null || watchdogIntervalMs <= 0L) return
-        val scheduler = Executors.newSingleThreadScheduledExecutor { runnable ->
-            Thread(runnable, "xbox-presence-watch").apply { isDaemon = true }
-        }
-        watchdogExecutor = scheduler
-        scheduler.scheduleWithFixedDelay(::watchTick, watchdogIntervalMs, watchdogIntervalMs, TimeUnit.MILLISECONDS)
+    private fun cancelWatchdogLocked() {
+        watchdogGeneration++
+        watchdogTask?.cancel(false)
+        watchdogTask = null
     }
 
-    internal fun watchTick() {
-        val shouldStop: Boolean
+    private fun armWatchdogLocked(currentTime: Long) {
+        if (closed || credentials == null || retiring || suspendedSince != null || watchdogIntervalMs <= 0L) {
+            cancelWatchdogLocked()
+            return
+        }
+        val scheduler = watchdogExecutor ?: ScheduledThreadPoolExecutor(1) { runnable ->
+            Thread(runnable, "xbox-presence-watch").apply { isDaemon = true }
+        }.apply {
+            removeOnCancelPolicy = true
+            watchdogExecutor = this
+        }
+        cancelWatchdogLocked()
+        val expectedGen = watchdogGeneration
+        val delayMs = (lastSeen + heartbeatTimeoutMs - currentTime).coerceAtLeast(1L)
+        watchdogTask = runCatching {
+            scheduler.schedule({ watchTick(expectedGen) }, delayMs, TimeUnit.MILLISECONDS)
+        }.getOrNull()
+    }
+
+    internal fun watchTick(expectedGen: Long? = null) {
         var cancel: (() -> Unit)? = null
         synchronized(lock) {
-            if (closed) return
-            if (lifecycle() == Lifecycle.REVOKED) {
-                shouldStop = true
-            } else if (suspended()) {
-                if (credentials != null) lastSeen = maxOf(lastSeen, now())
-                shouldStop = false
+            if (expectedGen != null && expectedGen != watchdogGeneration) return
+            watchdogTask = null
+            if (closed || credentials == null || retiring) return
+            val currentTime = now()
+            if (suspendedSince != null) return
+            if (suspended()) {
+                lastSeen = maxOf(lastSeen, currentTime)
+                armWatchdogLocked(currentTime)
+                return
+            }
+            if (currentTime - lastSeen >= heartbeatTimeoutMs) {
+                cancel = retireLocked()
             } else {
-                shouldStop = false
-                if (credentials != null && !retiring && now() - lastSeen >= HEARTBEAT_TIMEOUT_MS) {
-                    cancel = retireLocked()
-                }
+                armWatchdogLocked(currentTime)
             }
         }
-        if (shouldStop) stopAsync()
-        else runCatching { cancel?.invoke() }
+        runCatching { cancel?.invoke() }
     }
 
     private fun sendPost(creds: Credentials) {
@@ -348,7 +403,7 @@ internal class XboxTitlePresence(
                 if (!abortable) return@request
                 val abortNow: Boolean
                 synchronized(lock) {
-                    abortNow = cancel != null && (closed || retiring)
+                    abortNow = cancel != null && (closed || retiring || lifecycle() != Lifecycle.ACTIVE)
                     activeCancel = if (abortNow) null else cancel
                 }
                 if (abortNow) {
@@ -410,8 +465,11 @@ internal class XboxTitlePresence(
                             else -> 0L
                         }
                         val currentTime = now()
-                        if (!closed && pending != null && !postInFlight && currentTime >= nextAttempt && lifecycle() == Lifecycle.ACTIVE) {
-                            schedulePostLocked(pending, currentTime)
+                        if (!closed && pending != null) {
+                            armWatchdogLocked(currentTime)
+                            if (!postInFlight && currentTime >= nextAttempt && lifecycle() == Lifecycle.ACTIVE) {
+                                schedulePostLocked(pending, currentTime)
+                            }
                         }
                         clearEpoch
                     }
@@ -452,7 +510,7 @@ internal class XboxTitlePresence(
 
     fun stopAsync(): Future<Unit> {
         val cancel: (() -> Unit)?
-        val watch: ScheduledExecutorService?
+        val watch: ScheduledThreadPoolExecutor?
         val done: CompletableFuture<Unit>
         val clearKey: String?
         val clearEpoch: Long
@@ -465,10 +523,12 @@ internal class XboxTitlePresence(
             val expectedBaseline = attemptBaselineEpoch
             val currentUser = creds?.user ?: user
             cancel = activeCancel
+            cancelWatchdogLocked()
             watch = watchdogExecutor
             credentials = null
             pendingCleanup = null
             sent = false
+            suspendedSince = null
             watchdogExecutor = null
             if (currentUser == null || (!wasSent && !postInFlight && !retiring)) {
                 clearKey = currentUser?.let(::laneKey)

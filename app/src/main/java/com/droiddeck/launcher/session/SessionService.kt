@@ -3033,6 +3033,7 @@ class SessionService : Service() {
                         updateBridgeNoFramePauseState()
                         SessionState.resumeFailed = false
                         runCatching { com.droiddeck.launcher.power.PowerManager.onSuspendChanged(this, true) }
+                        runCatching { com.droiddeck.launcher.stores.xbox.XboxRuntime.onSuspendChanged(true) }
                         resumeRecovery.reset()
                         SessionEvents.transition(SessionPhase.SUSPENDED, "session.suspended")
                         releaseLocks()
@@ -3053,6 +3054,7 @@ class SessionService : Service() {
                             refreezeAudioOnly = refreeze && !rollbackPending
                             SessionState.suspended = true
                             updateBridgeNoFramePauseState()
+                            runCatching { com.droiddeck.launcher.stores.xbox.XboxRuntime.onSuspendChanged(true) }
                             SessionState.resumeFailed = rollbackPending
                             if (rollbackPending) Log.w(TAG, "could not return the session to running after the suspend failed")
                             refreshNotification()
@@ -3085,6 +3087,7 @@ class SessionService : Service() {
                         updateBridgeNoFramePauseState()
                         SessionState.resumeFailed = false
                         runCatching { com.droiddeck.launcher.power.PowerManager.onSuspendChanged(this, false) }
+                        runCatching { com.droiddeck.launcher.stores.xbox.XboxRuntime.onSuspendChanged(false) }
                         suspendAttemptFailed = false
                         resumeRecovery.reset()
                         mainHandler.removeCallbacks(retryResume)
@@ -3102,6 +3105,7 @@ class SessionService : Service() {
                         mainHandler.removeCallbacks(retryResume)
                         updateBridgeNoFramePauseState()
                         runCatching { com.droiddeck.launcher.power.PowerManager.onSuspendChanged(this, false) }
+                        runCatching { com.droiddeck.launcher.stores.xbox.XboxRuntime.onSuspendChanged(false) }
                         SessionEvents.transition(SessionEvents.resumePhase(), "session.resume_lost_guest")
                         Log.w(TAG, "a game ended before its memory was read back from storage")
                         refreshNotification()
