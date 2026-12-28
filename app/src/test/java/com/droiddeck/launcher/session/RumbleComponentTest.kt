@@ -121,6 +121,21 @@ class RumbleComponentTest {
         assertFalse(pad.vibrating)
     }
 
+    @Test fun playersPastTheMouseFeelTheirOwnEffects() {
+        val pads = mapOf(PAD_ID to FakeMotors(), SECOND_PAD_ID to FakeMotors(), THIRD_PAD_ID to FakeMotors())
+        rumble.controllerMotors = { pads[it] }
+        activeController(PAD_ID, slot = 3)
+        activeController(SECOND_PAD_ID, slot = 4)
+        activeController(THIRD_PAD_ID, slot = PadBridge.SLOTS - 1)
+        effect(slot = 5)
+        assertEquals(listOf(false, true, false), pads.values.map { it.vibrating })
+        effect(slot = 5, strong = 0, weak = 0)
+        effect(slot = PadBridge.SLOTS)
+        assertEquals(listOf(false, false, true), pads.values.map { it.vibrating })
+        effect(slot = 3)
+        assertEquals(listOf(true, false, true), pads.values.map { it.vibrating })
+    }
+
     @Test fun aHeldEffectStopsWhenTheProcessThatStartedItIsGone() {
         val pad = FakeMotors()
         var alive = true
@@ -563,6 +578,28 @@ class RumbleComponentTest {
         assertTrue(first.vibrating)
         effect(strong = 300, weak = 0, slot = 16)
         assertEquals(Triple(300, 0, 5000L), second.played.last())
+        assertFalse(shadowOf(vibrator).isVibrating)
+    }
+
+    @Test fun aReseatedSteamVirtualPadRumblesTheControllerInUse() {
+        val idle = FakeMotors()
+        val inUse = FakeMotors()
+        rumble.controllerMotors = { id -> if (id == PAD_ID) idle else if (id == SECOND_PAD_ID) inUse else null }
+        activeController(PAD_ID)
+        activeController(SECOND_PAD_ID, slot = 1)
+        effect(strong = 100, weak = 0, slot = 16)
+        assertEquals(listOf(Triple(100, 0, 5000L)), inUse.played)
+        assertTrue("rumble went to the controller nobody is holding", idle.played.isEmpty())
+        assertFalse(shadowOf(vibrator).isVibrating)
+    }
+
+    @Test fun aSteamVirtualPadForAPlayerWithoutMotorsStillUsesTheActiveController() {
+        val external = FakeMotors()
+        rumble.controllerMotors = { id -> if (id == SECOND_PAD_ID) external else null }
+        activeController(PAD_ID)
+        activeController(SECOND_PAD_ID, slot = 1)
+        effect(strong = 100, weak = 0, slot = 16)
+        assertEquals(listOf(Triple(100, 0, 5000L)), external.played)
         assertFalse(shadowOf(vibrator).isVibrating)
     }
 
